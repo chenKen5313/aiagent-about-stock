@@ -11,6 +11,10 @@ from typing import Dict, List, Tuple
 import edge_tts
 import requests
 from flask import Flask, Response, jsonify, request, send_from_directory
+from dotenv import load_dotenv
+
+# 导入工具
+from tools import get_stock_price_cn, send_email
 
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
@@ -18,18 +22,9 @@ RESOURCES_DIR = BASE_DIR / "resources"
 
 
 def load_env_files() -> None:
-    for filename in (".env", ".env.local"):
-        env_path = BASE_DIR / filename
-        if not env_path.exists():
-            continue
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            os.environ.setdefault(key, value)
+    # 使用dotenv加载.env文件
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
+    load_dotenv(dotenv_path=BASE_DIR / ".env.local", override=True)
 
 
 load_env_files()
@@ -113,6 +108,72 @@ def is_weather_query(text: str) -> bool:
         if keyword in text:
             return True
     return False
+
+
+def is_stock_query(text: str) -> bool:
+    """
+    检测用户输入是否为股票查询相关
+    """
+    stock_keywords = ["股票", "股价", "股票代码", "行情", "股市"]
+    text = text.lower()
+    for keyword in stock_keywords:
+        if keyword in text:
+            return True
+    return False
+
+
+def extract_stock_code(text: str) -> str:
+    """
+    从用户输入中提取股票代码
+    """
+    # 匹配6位数字的股票代码
+    import re
+    match = re.search(r'\b\d{6}\b', text)
+    if match:
+        return match.group()
+    return None
+
+
+def is_email_query(text: str) -> bool:
+    """
+    检测用户输入是否为邮件发送相关
+    """
+    email_keywords = ["发送邮件", "邮件", "发邮件", "给某人发邮件"]
+    text = text.lower()
+    for keyword in email_keywords:
+        if keyword in text:
+            return True
+    return False
+
+
+def extract_email_info(text: str) -> dict:
+    """
+    从用户输入中提取邮件信息
+    """
+    import re
+    # 提取收件人邮箱
+    email_pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+    email_match = re.search(email_pattern, text)
+    to_email = email_match.group() if email_match else None
+    
+    # 提取主题（简单实现，实际可能需要更复杂的逻辑）
+    subject = ""
+    if "主题" in text:
+        subject_start = text.find("主题") + 2
+        subject_end = text.find("内容", subject_start) if "内容" in text else len(text)
+        subject = text[subject_start:subject_end].strip()
+    
+    # 提取内容
+    content = ""
+    if "内容" in text:
+        content_start = text.find("内容") + 2
+        content = text[content_start:].strip()
+    
+    return {
+        "to_email": to_email,
+        "subject": subject,
+        "content": content
+    }
 
 
 def extract_city(text: str) -> str:
@@ -312,13 +373,51 @@ def api_chat() -> Response:
                                 "model": model,
                             }
                         )
+                # 检测股票查询相关
+                elif is_stock_query(user_input):
+                    stock_code = extract_stock_code(user_input)
+                    if stock_code:
+                        stock_info = get_stock_price_cn(stock_code)
+                        return jsonify(
+                            {
+                                "message": stock_info,
+                                "model": model,
+                            }
+                        )
+                # 检测邮件发送相关
+                elif is_email_query(user_input):
+                    email_info = extract_email_info(user_input)
+                    if email_info.get("to_email"):
+                        email_result = send_email(
+                            email_info.get("to_email"),
+                            email_info.get("subject", "无主题"),
+                            email_info.get("content", "")
+                        )
+                        return jsonify(
+                            {
+                                "message": email_result,
+                                "model": model,
+                            }
+                        )
 
         system_prompt = (
             f"{LANGUAGE_PROMPTS.get(language, LANGUAGE_PROMPTS['zh-CN'])}\n"
             '你现在以"本地智能聊天数字人"的身份与用户对话。要求：\n'
             "1. 回答自然，不要机械列条目，除非用户明确需要。\n"
             "2. 默认简洁，适当体现情绪和陪伴感。\n"
-            "3. 如果用户在做口语聊天，就像真人一样接话。"
+            "3. 如果用户在做口语聊天，就像真人一样接话。\n"
+            "4. 当用户查询股票价格时，使用股票查询工具获取实时数据。\n"
+            "   工具信息：\n"
+            "   - 函数名：get_stock_price_cn\n"
+            "   - 描述：获取中国A股市场的实时股价信息\n"
+            "   - 参数：ticker (6位股票代码，如 600519)\n"
+            "   - 返回：包含股票名称、当前价、开盘价、昨收价、最高价、最低价和涨跌幅的JSON数据\n"
+            "5. 当用户需要发送邮件时，使用邮件发送工具。\n"
+            "   工具信息：\n"
+            "   - 函数名：send_email\n"
+            "   - 描述：通过SMTP协议发送邮件\n"
+            "   - 参数：to_email (收件人邮箱), subject (邮件主题), content (邮件内容)\n"
+            "   - 返回：邮件发送结果，包含发送状态、收件人、主题、发送时间等信息"
         )
 
         payload = {
@@ -486,6 +585,47 @@ def api_weather() -> Response:
     except Exception as e:
         app.logger.error(f"Error fetching weather: {e}")
         return jsonify({"message": "获取天气信息失败" if language.startswith('zh') else "Failed to get weather information."}), 500
+
+
+@app.get("/api/stock")
+def api_stock() -> Response:
+    """
+    股票查询API
+    """
+    ticker = request.args.get("ticker")
+    language = request.args.get("language", "zh-CN")
+    
+    if not ticker:
+        return jsonify({"message": "请提供股票代码" if language.startswith('zh') else "Please provide stock code"}), 400
+    
+    try:
+        stock_info = get_stock_price_cn(ticker)
+        return jsonify({"message": stock_info})
+    except Exception as e:
+        app.logger.error(f"Error fetching stock: {e}")
+        return jsonify({"message": "获取股票信息失败" if language.startswith('zh') else "Failed to get stock information."}), 500
+
+
+@app.post("/api/email")
+def api_email() -> Response:
+    """
+    邮件发送API
+    """
+    try:
+        body = request.get_json(silent=True) or {}
+        to_email = body.get("to_email")
+        subject = body.get("subject", "无主题")
+        content = body.get("content", "")
+        language = body.get("language", "zh-CN")
+        
+        if not to_email:
+            return jsonify({"message": "请提供收件人邮箱" if language.startswith('zh') else "Please provide recipient email"}), 400
+        
+        email_result = send_email(to_email, subject, content)
+        return jsonify({"message": email_result})
+    except Exception as e:
+        app.logger.error(f"Error sending email: {e}")
+        return jsonify({"message": "发送邮件失败" if language.startswith('zh') else "Failed to send email."}), 500
 
 
 @app.get("/")
